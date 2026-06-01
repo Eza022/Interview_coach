@@ -1,0 +1,6 @@
+{
+  "name": "AI Interview Coach",
+  "description": "An AI-powered technical and behavioral interview preparation coach for developers. Practice coding challenges, mock interviews, system design, and receive STAR behavioral feedback with progress tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
