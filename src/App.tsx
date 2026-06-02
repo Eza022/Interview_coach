@@ -14,7 +14,7 @@ import { OnboardingData, SolvedProblem } from './types';
 import { LayoutDashboard, Code, BrainCircuit, Star, BookOpen, Settings2, LogOut, Award } from 'lucide-react';
 
 export default function App() {
-  // --- STATE FOR USER PROGRESS ---
+  // --- STATE FOR USER PROGRESS HERE---
   const [profile, setProfile] = useState<OnboardingData | null>(null);
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   
