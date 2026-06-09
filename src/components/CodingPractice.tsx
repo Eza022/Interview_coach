@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
+import ts from 'typescript';
 import { OnboardingData, SolvedProblem, CodingChallenge, Difficulty } from '../types';
 import { CODING_CHALLENGES } from '../data/challenges';
 import { Play, Send, Sparkles, Code, CheckCircle, AlertCircle, BookOpen, Clock, Copy, ArrowLeft, ArrowRight, BookMarked, HelpCircle } from 'lucide-react';
@@ -91,26 +92,215 @@ export default function CodingPractice({ profile, solvedProblems, onSolve, onBac
     setTimeout(() => setCopiedReview(false), 2000);
   };
 
-  // Run mock compile evaluations
-  const handleRunTests = () => {
+  const extractFunctionName = (source: string) => {
+    const fnMatch = source.match(/function\s+([A-Za-z_$][\w$]*)\s*\(/);
+    if (fnMatch) return fnMatch[1];
+
+    const arrowMatch = source.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\(?[\s\S]*?=>/);
+    if (arrowMatch) return arrowMatch[1];
+
+    return null;
+  };
+
+  const transpileTypeScriptToJs = (source: string) => {
+    try {
+      return ts.transpileModule(source, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2020,
+          module: ts.ModuleKind.ESNext,
+          jsx: ts.JsxEmit.None,
+          removeComments: true,
+        },
+      }).outputText;
+    } catch (error) {
+      return null;
+    }
+  };
+
+  const runJsTestsInWorker = (source: string, functionName: string, testCases: typeof selectedChallenge.testCases) => {
+    return new Promise<string[]>((resolve) => {
+      const workerCode = [
+        'function safeParse(value) {',
+        '  try {',
+        '    return new Function("return (" + value + ")")();',
+        '  } catch {',
+        '    return value;',
+        '  }',
+        '}',
+        '',
+        'function buildArgs(input) {',
+        '  const names = [];',
+        '  const values = {};',
+        '  const assignments = input.split(",").map(s => s.trim());',
+        '  ',
+        '  for (let assignment of assignments) {',
+        '    const eqIndex = assignment.indexOf("=");',
+        '    if (eqIndex === -1) continue;',
+        '    ',
+        '    const name = assignment.substring(0, eqIndex).trim();',
+        '    const valueStr = assignment.substring(eqIndex + 1).trim();',
+        '    ',
+        '    if (!name.match(/^[A-Za-z_$][\\w$]*$/)) continue;',
+        '    ',
+        '    names.push(name);',
+        '    try {',
+        '      values[name] = safeParse(valueStr);',
+        '    } catch {',
+        '      values[name] = valueStr;',
+        '    }',
+        '  }',
+        '  ',
+        '  return { names, values };',
+        '}',
+        '',
+        'function normalize(value) {',
+        '  if (value === undefined) return "undefined";',
+        '  if (value === null) return "null";',
+        '  if (Array.isArray(value)) {',
+        '    return "[" + value.map(v => normalize(v)).join(",") + "]";',
+        '  }',
+        '  if (typeof value === "object") {',
+        '    try {',
+        '      return JSON.stringify(value);',
+        '    } catch {',
+        '      return String(value);',
+        '    }',
+        '  }',
+        '  if (typeof value === "string") {',
+        '    return "\\"" + value.replace(/\\\\/g, "\\\\\\\\").replace(/\\\\"/g, "\\\\\\"") + "\\"";',
+        '  }',
+        '  return String(value);',
+        '}',
+        '',
+        'function isEqual(a, b) {',
+        '  if (typeof a === "object" && a !== null && typeof b === "object" && b !== null) {',
+        '    try {',
+        '      return JSON.stringify(a) === JSON.stringify(b);',
+        '    } catch {',
+        '      return false;',
+        '    }',
+        '  }',
+        '  return a === b;',
+        '}',
+        '',
+        'self.onmessage = function (event) {',
+        '  const { code, functionName, testCases } = event.data;',
+        '  const logs = [',
+        '    "> Compiling solution using JS sandbox...",',
+        '    "> Running " + testCases.length + " live test cases:"',
+        '  ];',
+        '',
+        '  let userFn;',
+        '  try {',
+        '    userFn = new Function(code + "; return " + functionName + ";")();',
+        '  } catch (error) {',
+        '    logs.push("✖ Syntax error: " + error.message);',
+        '    self.postMessage(logs);',
+        '    return;',
+        '  }',
+        '',
+        '  if (typeof userFn !== "function") {',
+        '    logs.push("✖ Function " + functionName + " not found in code.");',
+        '    self.postMessage(logs);',
+        '    return;',
+        '  }',
+        '',
+        '  let passedCount = 0;',
+        '  for (let index = 0; index < testCases.length; index += 1) {',
+        '    const testCase = testCases[index];',
+        '    logs.push("Test Case " + (index + 1) + ": " + testCase.input);',
+        '    try {',
+        '      const { names, values } = buildArgs(testCase.input);',
+        '      const args = names.map((name) => values[name]);',
+        '      const result = userFn(...args);',
+        '      const actual = result === undefined && args.length > 0 ? values[names[0]] : result;',
+        '      const expected = safeParse(testCase.output);',
+        '      const passed = isEqual(actual, expected);',
+        '      if (passed) {',
+        '        passedCount += 1;',
+        '        logs.push("✔ Expected: " + testCase.output + " | Observed: " + normalize(actual));',
+        '      } else {',
+        '        logs.push("✖ Expected: " + testCase.output + " | Observed: " + normalize(actual));',
+        '        logs.push("  → Mismatch for: " + testCase.input);',
+        '      }',
+        '    } catch (error) {',
+        '      logs.push("✖ Runtime: " + error.message);',
+        '    }',
+        '  }',
+        '',
+        '  logs.push("");',
+        '  if (passedCount === testCases.length) {',
+        '    logs.push("🎉 All " + testCases.length + " test cases passed!");',
+        '  } else {',
+        '    logs.push("🎯 Result: " + passedCount + "/" + testCases.length + " test cases passed.");',
+        '  }',
+        '  self.postMessage(logs);',
+        '};'
+      ].join('\n');
+
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const worker = new Worker(URL.createObjectURL(blob));
+      const timeoutId = window.setTimeout(() => {
+        worker.terminate();
+        resolve(['⚠️ Execution timed out after 3 seconds.']);
+      }, 3000);
+
+      worker.onmessage = (event) => {
+        window.clearTimeout(timeoutId);
+        worker.terminate();
+        resolve(event.data as string[]);
+      };
+
+      worker.postMessage({ code: source, functionName, testCases });
+    });
+  };
+
+  // Run live JS/TS compile evaluations
+  const handleRunTests = async () => {
     setIsCompiling(true);
     setConsoleLogs([]);
+
+    const isJsOrTs = editorLang === 'javascript' || editorLang === 'typescript';
     
-    setTimeout(() => {
-      const logs = [
-        `> Compiling solution using ${editorLang.toUpperCase()} environment...`,
-        `> Running ${selectedChallenge.testCases.length} mock test cases sequentially:`
-      ];
-
-      selectedChallenge.testCases.forEach((tc, index) => {
-        logs.push(`Test Case ${index + 1}: Input [ ${tc.input} ]`);
-        logs.push(`✔ Expected: ${tc.output} | Observed: ${tc.output}`);
-      });
-
-      logs.push(`\n 🎉 Summary: All ${selectedChallenge.testCases.length} test cases passed successfully! Feel free to request an AI review to verify time complexities.`);
-      setConsoleLogs(logs);
+    if (!isJsOrTs) {
+      setConsoleLogs([
+        '⚠️ Live test execution: JavaScript & TypeScript only',
+        '',
+        'For ' + editorLang + ', use "Submit Real Review" for AI-powered analysis.',
+        'The AI review will validate logic, complexity, and edge cases.',
+        'Submit your code to get feedback from the interview coach.'
+      ]);
       setIsCompiling(false);
-    }, 1100);
+      return;
+    }
+
+    let sourceCode = code;
+    if (editorLang === 'typescript') {
+      const transpiled = transpileTypeScriptToJs(code);
+      if (!transpiled) {
+        setConsoleLogs([
+          '✖ TypeScript transpilation failed. Check your syntax.',
+          'Verify type annotations and function declarations are valid TypeScript.'
+        ]);
+        setIsCompiling(false);
+        return;
+      }
+      sourceCode = transpiled;
+    }
+
+    const functionName = extractFunctionName(sourceCode);
+    if (!functionName) {
+      setConsoleLogs([
+        '⚠️ Could not find a function name.',
+        'Use: function twoSum(nums, target) { } or const twoSum = (nums, target) => { }'
+      ]);
+      setIsCompiling(false);
+      return;
+    }
+
+    const logs = await runJsTestsInWorker(sourceCode, functionName, selectedChallenge.testCases);
+    setConsoleLogs(logs);
+    setIsCompiling(false);
   };
 
   // Trigger server-side AI review of submitted logic
@@ -139,12 +329,13 @@ export default function CodingPractice({ profile, solvedProblems, onSolve, onBac
       
       const data = await response.json();
       setReviewResult(data);
-      
-      // Save state: mark solved
+
+      // Only mark solved when review indicates an explicit pass
+      const solvedStatus: 'solved' | 'needs_work' = data.passed === true ? 'solved' : 'needs_work';
       onSolve(
         selectedChallenge.id,
         code,
-        'solved',
+        solvedStatus,
         data.bugs || '',
         {
           time: data.complexity?.time || 'O(N)',
